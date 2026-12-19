@@ -1,6 +1,21 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 
+declare module "@earendil-works/pi-agent-core" {
+	interface CustomAgentMessages {
+		custom: Pick<
+			Extract<SessionTreeEntry, { type: "custom_message" }>,
+			"customType" | "content" | "display" | "details"
+		> & { role: "custom"; timestamp: number };
+		branchSummary: {
+			role: "branchSummary";
+			summary: string;
+			fromId: string;
+			timestamp: number;
+		};
+	}
+}
+
 export interface SessionMetadata {
 	id: string;
 	createdAt: string;

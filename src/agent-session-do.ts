@@ -20,6 +20,7 @@ import { getModel, streamSimple } from "@earendil-works/pi-ai/compat";
 import { DOSessionStorage } from "./do-session-storage.ts";
 import type { ClientMessage, ServerMessage } from "./protocol.ts";
 import { parseClientMessage, serializeServerMessage } from "./protocol.ts";
+import { RunError, Runs, requestId } from "./runs.ts";
 import {
 	SessionTree as Session,
 	type SessionTreeEntry,
@@ -45,6 +46,7 @@ export function createAgentSessionDOClass<Env extends AgentEnv, Ctx = void>(
 	const DEFAULT_IDLE_MS = 5 * 60 * 1000; // 5 min
 
 	return class AgentSessionDO implements DurableObject {
+		/** @internal */ _runs: Runs;
 		/** @internal */ _ctx: DurableObjectState;
 		/** @internal */ _env: Env;
 		/** @internal */ _agent: Agent | null = null;
@@ -65,6 +67,7 @@ export function createAgentSessionDOClass<Env extends AgentEnv, Ctx = void>(
 
 		constructor(ctx: DurableObjectState, env: Env) {
 			this._ctx = ctx;
+			this._runs = new Runs(ctx);
 			this._env = env;
 			this._sessionId = ctx.id.toString();
 
@@ -100,7 +103,9 @@ export function createAgentSessionDOClass<Env extends AgentEnv, Ctx = void>(
 			).length;
 
 			// Only append messages that are new since last persist
-			const newMessages = messages.slice(existingMessageCount);
+			const newMessages = messages
+				.filter((m) => m.role !== "system")
+				.slice(existingMessageCount);
 			for (const msg of newMessages) {
 				await session.appendMessage(msg);
 			}
@@ -213,7 +218,7 @@ export function createAgentSessionDOClass<Env extends AgentEnv, Ctx = void>(
 				}
 
 				// Persist on turn_end via session tree
-				if (event.type === "turn_end" && this._agent) {
+				if (event.type === "turn_end" && this._agent && !this._runs.busy) {
 					this._ctx.waitUntil(
 						this._persistMessages(this._agent.state.messages),
 					);
@@ -311,7 +316,7 @@ export function createAgentSessionDOClass<Env extends AgentEnv, Ctx = void>(
 				modelProvider: s.model.provider,
 				thinkingLevel: s.thinkingLevel,
 				toolNames: s.tools.map((t) => t.name),
-				messages: s.messages,
+				messages: s.messages.filter((m) => m.role !== "system"),
 				isStreaming: s.isStreaming,
 				error: s.errorMessage,
 				usage: this._usage.turnCount > 0 ? this._usage : undefined,
@@ -331,7 +336,7 @@ export function createAgentSessionDOClass<Env extends AgentEnv, Ctx = void>(
 		async _hydrateFromStorageIfNeeded(): Promise<void> {
 			await this._loadSessionContext();
 			const agent = this._ensureAgent(this._sessionContext);
-			if (agent.state.messages.length > 0) return; // already hydrated
+			if (agent.state.messages.some((m) => m.role !== "system")) return;
 			const persisted = await this._loadMessagesFromSession();
 			if (persisted.length === 0) return;
 			// Destroy current (empty) agent and recreate with persisted messages
@@ -381,7 +386,7 @@ export function createAgentSessionDOClass<Env extends AgentEnv, Ctx = void>(
 
 		async alarm(): Promise<void> {
 			const sockets = this._ctx.getWebSockets();
-			if (sockets.length === 0) {
+			if (sockets.length === 0 && !this._runs.busy) {
 				// No clients connected — tear down in-memory agent
 				this._destroyAgent();
 			} else {
@@ -393,6 +398,77 @@ export function createAgentSessionDOClass<Env extends AgentEnv, Ctx = void>(
 		// -----------------------------------------------------------------
 		// HTTP fetch — handles WS upgrade
 		// -----------------------------------------------------------------
+
+		/** @internal */
+		async _prepareRunText(text: string, _context?: Ctx): Promise<string> {
+			return text;
+		}
+
+		/** @internal */
+		_submitRun(
+			prompt: Extract<ClientMessage, { type: "prompt" }>,
+			context?: Ctx,
+		) {
+			return this._runs.submit(
+				prompt,
+				() => Boolean(this._agent?.state.isStreaming),
+				async () => {
+					if (context !== undefined) {
+						this._sessionContext = context;
+						await this._ctx.storage.put("session_context", context);
+						this._destroyAgent();
+					}
+					await this._hydrateFromStorageIfNeeded();
+					const agent = this._ensureAgent(this._sessionContext);
+					const start = agent.state.messages.length;
+					// Enrich only after admission: a retry must compare the original input.
+					const text = await this._prepareRunText(prompt.text, context);
+					await agent.prompt(text, prompt.images);
+					await this._persistMessages(agent.state.messages);
+					return agent.state.messages.slice(start);
+				},
+			);
+		}
+
+		/** @internal */
+		async _getRun(request: Request): Promise<Response> {
+			try {
+				const body = await request.json<{ requestId: string } | null>();
+				return Response.json(await this._runs.get(requestId(body?.requestId)));
+			} catch (error) {
+				if (error instanceof RunError || error instanceof SyntaxError)
+					return Response.json({ error: "INVALID_REQUEST" }, { status: 400 });
+				throw error;
+			}
+		}
+
+		/** @internal */
+		async _prompt(request: Request): Promise<Response> {
+			try {
+				const ctx = await config.extractSessionContext?.(request, this._env);
+				const body =
+					await request.json<Extract<ClientMessage, { type: "prompt" }>>();
+				if (body.requestId !== undefined)
+					return Response.json(await this._submitRun(body, ctx));
+				if (this._runs.busy) throw new RunError("BUSY");
+				if (ctx !== undefined) {
+					this._sessionContext = ctx;
+					await this._ctx.storage.put("session_context", ctx);
+					this._destroyAgent();
+				}
+				await this._hydrateFromStorageIfNeeded();
+				const agent = this._ensureAgent(this._sessionContext);
+				this._ctx.waitUntil(agent.prompt(body.text, body.images));
+				return Response.json({ ok: true, sessionId: this._sessionId });
+			} catch (error) {
+				if (error instanceof RunError)
+					return Response.json(
+						{ error: error.code },
+						{ status: error.code === "INVALID_REQUEST" ? 400 : 409 },
+					);
+				return Response.json({ error: "Invalid prompt" }, { status: 400 });
+			}
+		}
 
 		async fetch(request: Request): Promise<Response> {
 			const url = new URL(request.url);
@@ -416,6 +492,14 @@ export function createAgentSessionDOClass<Env extends AgentEnv, Ctx = void>(
 
 				return new Response(null, { status: 101, webSocket: client });
 			}
+
+			if (request.method === "POST" && url.pathname.endsWith("/get_run"))
+				return this._getRun(request);
+			if (
+				this._runs.busy &&
+				(request.method === "DELETE" || url.pathname.endsWith("/navigate"))
+			)
+				return Response.json({ error: "BUSY" }, { status: 409 });
 
 			// REST: GET /state
 			if (request.method === "GET" && url.pathname.endsWith("/state")) {
@@ -457,31 +541,8 @@ export function createAgentSessionDOClass<Env extends AgentEnv, Ctx = void>(
 				return new Response(null, { status: 204 });
 			}
 
-			// REST: POST /prompt  (fire-and-forget prompt via HTTP)
-			if (request.method === "POST" && url.pathname.endsWith("/prompt")) {
-				try {
-					if (config.extractSessionContext) {
-						const ctx = await config.extractSessionContext(request, this._env);
-						this._sessionContext = ctx;
-						await this._ctx.storage.put("session_context", ctx);
-						// If agent already exists, destroy and recreate with new context
-						if (this._agent) {
-							this._destroyAgent();
-						}
-					}
-					// Restore persisted conversation history before prompting
-					await this._hydrateFromStorageIfNeeded();
-					const body = (await request.json()) as {
-						text: string;
-						images?: any[];
-					};
-					const agent = this._ensureAgent(this._sessionContext);
-					this._ctx.waitUntil(agent.prompt(body.text, body.images));
-					return Response.json({ ok: true, sessionId: this._sessionId });
-				} catch (e: any) {
-					return Response.json({ error: e.message }, { status: 400 });
-				}
-			}
+			if (request.method === "POST" && url.pathname.endsWith("/prompt"))
+				return this._prompt(request);
 
 			// REST: POST /label — add a label to an entry
 			if (request.method === "POST" && url.pathname.endsWith("/label")) {
@@ -548,7 +609,7 @@ export function createAgentSessionDOClass<Env extends AgentEnv, Ctx = void>(
 				this._sendTo(ws, {
 					type: "error",
 					message: e.message ?? "Internal error",
-					code: "INTERNAL",
+					code: e instanceof RunError ? e.code : "INTERNAL",
 				});
 			}
 		}
@@ -608,7 +669,9 @@ export function createAgentSessionDOClass<Env extends AgentEnv, Ctx = void>(
 
 		/** @internal */
 		async _handleClearMessages(agent: Agent): Promise<void> {
-			agent.state.messages = [];
+			agent.state.messages = agent.state.messages
+				.filter((m) => m.role === "system")
+				.slice(-1);
 			this._session = null;
 			const storage = await DOSessionStorage.open(this._ctx.storage);
 			if (storage) await storage.deleteAll();
@@ -628,7 +691,10 @@ export function createAgentSessionDOClass<Env extends AgentEnv, Ctx = void>(
 		async _handleRestore(ws: WebSocket, agent: Agent): Promise<void> {
 			const messages = await this._loadMessagesFromSession();
 			if (messages.length > 0) {
-				agent.state.messages = messages;
+				agent.state.messages = [
+					...agent.state.messages.filter((m) => m.role === "system").slice(-1),
+					...messages,
+				];
 			}
 			this._sendTo(ws, { type: "restored", messages });
 		}
@@ -653,6 +719,25 @@ export function createAgentSessionDOClass<Env extends AgentEnv, Ctx = void>(
 			ws: WebSocket,
 			msg: ClientMessage,
 		): Promise<void> {
+			if (
+				msg.type === "get_run" ||
+				(msg.type === "prompt" && msg.requestId !== undefined)
+			) {
+				const id = requestId(msg.requestId);
+				const result =
+					msg.type === "get_run"
+						? await this._runs.get(id)
+						: await this._submitRun(msg);
+				this._sendTo(ws, { type: "run", requestId: id, result });
+				return;
+			}
+			if (
+				this._runs.busy &&
+				!["abort", "ping", "get_state", "get_entries", "get_branch"].includes(
+					msg.type,
+				)
+			)
+				throw new RunError("BUSY");
 			const agent = this._ensureAgent(this._sessionContext);
 
 			switch (msg.type) {

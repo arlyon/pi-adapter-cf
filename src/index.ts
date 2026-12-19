@@ -40,7 +40,7 @@ export type { AgentWorkerExports } from "./factory.ts";
 // ---- Factory (primary API) ----
 export { createAgentWorker } from "./factory.ts";
 // ---- Protocol (for custom client implementations) ----
-export type { ClientMessage, ServerMessage } from "./protocol.ts";
+export type { ClientMessage, RunResult, ServerMessage } from "./protocol.ts";
 export { parseClientMessage, serializeServerMessage } from "./protocol.ts";
 // ---- Persistence (for advanced use) ----
 export {

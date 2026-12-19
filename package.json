@@ -14,11 +14,13 @@
 	},
 	"files": [
 		"dist",
+		"!dist/*.test.*",
+		"!dist/test-utils.*",
 		"stubs",
 		"README.md"
 	],
 	"scripts": {
-		"postinstall": "patch-package",
+		"prepare": "patch-package",
 		"build": "tsgo",
 		"dev": "wrangler dev example/src/index.ts --config example/wrangler.toml",
 		"deploy:example": "wrangler deploy --config example/wrangler.toml",
@@ -51,8 +53,8 @@
 		"url": "https://github.com/arlyon/pi-adapter-cf/issues"
 	},
 	"dependencies": {
-		"@earendil-works/pi-agent-core": "0.84.2",
-		"@earendil-works/pi-ai": "0.84.2"
+		"@earendil-works/pi-agent-core": "1.10.0",
+		"@earendil-works/pi-ai": "1.10.0"
 	},
 	"devDependencies": {
 		"@barney-media/crap-typescript": "^0.3.0",
