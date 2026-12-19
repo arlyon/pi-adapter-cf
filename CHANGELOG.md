@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.0](https://github.com/arlyon/pi-adapter-cf/compare/pi-adapter-cf-v0.1.4...pi-adapter-cf-v0.2.0) (2026-12-19)
+
+
+### ⚠ BREAKING CHANGES
+
+* Pi 1.10 now provides system messages and tool state.
+
+### Features
+
+* add recoverable keyed prompts and adopt Pi 1.10 ([cd27c70](https://github.com/arlyon/pi-adapter-cf/commit/cd27c7040299c8ba976924f1b4d16e880357d5c2))
+
 ## [0.1.4](https://github.com/arlyon/pi-adapter-cf/compare/pi-adapter-cf-v0.1.3...pi-adapter-cf-v0.1.4) (2026-08-25)
 
 
