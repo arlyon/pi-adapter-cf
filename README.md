@@ -100,7 +100,8 @@ wrangler deploy
 | `POST` | `/sessions` | Create a new session |
 | `GET` | `/sessions/:id/ws` | WebSocket upgrade |
 | `GET` | `/sessions/:id/state` | Get current agent state (includes usage) |
-| `POST` | `/sessions/:id/prompt` | Send a prompt (fire-and-forget) |
+| `POST` | `/sessions/:id/prompt` | Send a prompt; include `requestId` for durable admission |
+| `POST` | `/sessions/:id/get_run` | Look up a keyed run by `requestId` |
 | `GET` | `/sessions/:id/usage` | Cumulative token usage and costs |
 | `GET` | `/sessions/:id/entries` | All session tree entries |
 | `GET` | `/sessions/:id/branch` | Current branch path |
@@ -110,6 +111,10 @@ wrangler deploy
 | `GET` | `/health` | Health check |
 
 ### WebSocket Protocol
+
+For keyed prompts, send `{"requestId":"job-1","text":"Hello"}` to the HTTP prompt endpoint, then `{"requestId":"job-1"}` to `get_run`. On WebSocket add `"type":"prompt"` or `"type":"get_run"`; a `run` response contains `requestId` and `result`. HTTP returns the result directly. Authorize access to each session before accepting either operation.
+
+The last 64 keyed admissions per session are retained. Identical retries return the existing result; changed input with the same key conflicts. A different prompt while a keyed run is active returns `BUSY`. Poll while `running`. A `completed` result contains the final assistant's text, not tool results or reasoning. Oversized results (over 60,000 serialized UTF-8 bytes) and execution failures return `failed`. `interrupted` means execution may have started before the object restarted. `not_found` may mean the key expired. Neither is proof that repeating an external side effect is safe. Omitting the ID retains fire-and-forget behaviour.
 
 Connect to `/sessions/:id/ws` and send JSON messages:
 

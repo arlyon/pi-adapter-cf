@@ -25,6 +25,7 @@ const SESSION_ROUTES: SessionRoute[] = [
 	{ action: "entries", method: "GET" },
 	{ action: "branch", method: "GET" },
 	{ action: "prompt", method: "POST", forwardBody: true },
+	{ action: "get_run", method: "POST", forwardBody: true },
 	{ action: "label", method: "POST", forwardBody: true },
 	{ action: "navigate", method: "POST", forwardBody: true },
 ];

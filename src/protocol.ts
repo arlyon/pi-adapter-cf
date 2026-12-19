@@ -17,8 +17,19 @@ import type { SerializableAgentState, SessionUsage } from "./types.ts";
 // Client → Server
 // ---------------------------------------------------------------------------
 
+export type RunResult =
+	| { status: "not_found" | "running" | "interrupted" }
+	| { status: "completed"; messages: AgentMessage[] }
+	| { status: "failed"; error: string };
+
 export type ClientMessage =
-	| { type: "prompt"; text: string; images?: ImageContent[] }
+	| {
+			type: "prompt";
+			text: string;
+			images?: ImageContent[];
+			requestId?: string;
+	  }
+	| { type: "get_run"; requestId: string }
 	| { type: "steer"; message: AgentMessage }
 	| { type: "follow_up"; message: AgentMessage }
 	| { type: "abort" }
@@ -43,6 +54,7 @@ export type ClientMessage =
 // ---------------------------------------------------------------------------
 
 export type ServerMessage =
+	| { type: "run"; requestId: string; result: RunResult }
 	| { type: "event"; event: AgentEvent }
 	| { type: "state"; state: SerializableAgentState }
 	| { type: "restored"; messages: AgentMessage[] }

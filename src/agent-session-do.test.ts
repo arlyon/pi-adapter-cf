@@ -103,6 +103,83 @@ function parseSent(ws: MockWebSocket): any[] {
 // ---------------------------------------------------------------------------
 
 describe("AgentSessionDO.fetch", () => {
+	it("validates run queries and distinguishes a missing run", async () => {
+		const { instance } = createDO();
+		const query = (body: string) =>
+			instance.fetch(
+				new Request("https://do/get_run", { method: "POST", body }),
+			);
+		for (const body of ["{", "null", "{}", '{"requestId":"bad/id"}']) {
+			expect((await query(body)).status).toBe(400);
+		}
+		expect(await (await query('{"requestId":"one"}')).json()).toEqual({
+			status: "not_found",
+		});
+	});
+	it("deduplicates across transports and replays after eviction", async () => {
+		const storage = new MockDurableObjectStorage();
+		const stream = createAssistantMessageEventStream();
+		const streamFn = vi.fn(() => stream);
+		const { instance } = createDO({ streamFn }, storage);
+		const payload = { requestId: "req:1", text: "hello" };
+		const post = (text = payload.text) =>
+			new Request("https://do/prompt", {
+				method: "POST",
+				body: JSON.stringify({ ...payload, text }),
+			});
+		const responses = await Promise.all([
+			instance.fetch(post()),
+			instance.fetch(post()),
+		]);
+		for (const response of responses)
+			expect(await response.json()).toEqual({ status: "running" });
+		expect((await instance.fetch(post("different"))).status).toBe(409);
+		for (const requestId of ["other", undefined]) {
+			const response = await instance.fetch(
+				new Request("https://do/prompt", {
+					method: "POST",
+					body: JSON.stringify({ text: "new", requestId }),
+				}),
+			);
+			expect(response.status).toBe(409);
+			expect(await response.json()).toEqual({ error: "BUSY" });
+		}
+		expect(
+			(await instance.fetch(new Request("https://do/", { method: "DELETE" })))
+				.status,
+		).toBe(409);
+		await vi.waitFor(() => expect(streamFn).toHaveBeenCalledOnce());
+		const cold = createDO({ streamFn }, storage).instance;
+		expect(await (await cold.fetch(post())).json()).toEqual({
+			status: "interrupted",
+		});
+		const message = fauxAssistantMessage("done");
+		stream.push({ type: "start", partial: message });
+		stream.push({ type: "done", reason: "stop", message });
+		await vi.waitFor(async () =>
+			expect(await instance._runs.get(payload.requestId)).toMatchObject({
+				status: "completed",
+			}),
+		);
+		const ws = new MockWebSocket();
+		for (const type of ["prompt", "get_run"]) {
+			await cold.webSocketMessage(
+				ws as unknown as WebSocket,
+				JSON.stringify({ type, ...payload }),
+			);
+		}
+		expect(parseSent(ws)).toHaveLength(2);
+		for (const reply of parseSent(ws))
+			expect(reply).toMatchObject({
+				type: "run",
+				requestId: payload.requestId,
+				result: {
+					status: "completed",
+					messages: [{ content: [{ text: "done" }] }],
+				},
+			});
+		expect(streamFn).toHaveBeenCalledOnce();
+	});
 	it("GET /usage returns empty usage when no turns", async () => {
 		const { instance } = createDO();
 		const resp = await instance.fetch(
@@ -844,9 +921,10 @@ describe("AgentSessionDO session persistence", () => {
 	it("_hydrateFromStorageIfNeeded does nothing for new session", async () => {
 		const { instance } = createDO();
 		await instance._hydrateFromStorageIfNeeded();
-		// Agent should be created with empty messages
-		expect(instance._agent).not.toBeNull();
-		expect(instance._agent?.state.messages.length).toBe(0);
+		// Pi 1.x holds instructions in a leading system message, not chat history.
+		expect(instance._agent?.state.messages.map((m) => m.role)).toEqual([
+			"system",
+		]);
 	});
 
 	// Regression: persisted messages must survive a fresh load. This is the
