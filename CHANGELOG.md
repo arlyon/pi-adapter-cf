@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.0](https://github.com/arlyon/pi-adapter-cf/compare/pi-adapter-cf-v0.2.0...pi-adapter-cf-v0.3.0) (2026-12-20)
+
+
+### Features
+
+* stream public text from keyed HTTP prompts with durable replay ([bde466c](https://github.com/arlyon/pi-adapter-cf/commit/bde466c55c0dc4b08337ee040ae5ab48e844dfb4))
+* stream public text from keyed HTTP prompts with durable replay ([d2cbd8d](https://github.com/arlyon/pi-adapter-cf/commit/d2cbd8d2a27a7a44656ebc455c05f034bc3b3afa))
+
 ## [0.2.0](https://github.com/arlyon/pi-adapter-cf/compare/pi-adapter-cf-v0.1.4...pi-adapter-cf-v0.2.0) (2026-12-19)
 
 
