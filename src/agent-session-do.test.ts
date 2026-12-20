@@ -116,6 +116,102 @@ describe("AgentSessionDO.fetch", () => {
 			status: "not_found",
 		});
 	});
+	it("streams only public text before completion, then replays without executing twice", async () => {
+		const stream = createAssistantMessageEventStream();
+		const streamFn = vi.fn(() => stream);
+		const { instance } = createDO({ streamFn });
+		const post = () =>
+			instance.fetch(
+				new Request("https://do/prompt", {
+					method: "POST",
+					headers: { accept: "application/x-ndjson" },
+					body: JSON.stringify({ text: "question", requestId: "live" }),
+				}),
+			);
+		const response = await post();
+		expect(response.headers.get("content-type")).toBe("application/x-ndjson");
+		const reader = response.body?.getReader();
+		if (!reader) throw new Error("missing body");
+		const read = async () =>
+			new TextDecoder().decode((await reader.read()).value);
+		expect(await read()).toContain("running");
+		await vi.waitFor(() => expect(streamFn).toHaveBeenCalledOnce());
+		const partial = fauxAssistantMessage("answer");
+		stream.push({ type: "start", partial });
+		stream.push({
+			type: "thinking_delta",
+			contentIndex: 0,
+			delta: "private",
+			partial,
+		});
+		stream.push({ type: "text_delta", contentIndex: 0, delta: "ans", partial });
+		expect(JSON.parse(await read())).toEqual({ delta: "ans" });
+		expect(await (await post()).json()).toEqual({ status: "running" });
+		stream.push({ type: "done", reason: "stop", message: partial });
+		expect(JSON.parse(await read())).toEqual({
+			status: "completed",
+			messages: [
+				{ role: "assistant", content: [{ type: "text", text: "answer" }] },
+			],
+		});
+		expect((await reader.read()).done).toBe(true);
+		expect(await (await post()).json()).toMatchObject({ status: "completed" });
+		expect(streamFn).toHaveBeenCalledOnce();
+	});
+	it("separates tool steps without exposing arguments or results", async () => {
+		const tool = fauxAssistantMessage("checking");
+		tool.stopReason = "toolUse";
+		tool.content.push({
+			type: "toolCall",
+			id: "x",
+			name: "private_tool",
+			arguments: { private: true },
+		});
+		const streamFn = vi
+			.fn()
+			.mockImplementationOnce(() => {
+				const s = createAssistantMessageEventStream();
+				s.push({ type: "start", partial: tool });
+				s.push({
+					type: "text_delta",
+					contentIndex: 0,
+					delta: "checking",
+					partial: tool,
+				});
+				s.push({ type: "done", message: tool, reason: "toolUse" });
+				return s;
+			})
+			.mockImplementation(() => {
+				const s = createAssistantMessageEventStream();
+				const message = fauxAssistantMessage("finished");
+				s.push({ type: "start", partial: message });
+				s.push({ type: "done", message, reason: "stop" });
+				return s;
+			});
+		const { instance } = createDO({ streamFn });
+		const res = await instance.fetch(
+			new Request("https://do/prompt", {
+				method: "POST",
+				headers: { accept: "application/x-ndjson" },
+				body: JSON.stringify({ requestId: "steps", text: "question" }),
+			}),
+		);
+		const lines = (await res.text())
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line));
+		expect(lines).toEqual([
+			{ status: "running" },
+			{ delta: "checking" },
+			{ step: "tool" },
+			{
+				status: "completed",
+				messages: [
+					{ role: "assistant", content: [{ type: "text", text: "finished" }] },
+				],
+			},
+		]);
+	});
 	it("deduplicates across transports and replays after eviction", async () => {
 		const storage = new MockDurableObjectStorage();
 		const stream = createAssistantMessageEventStream();
