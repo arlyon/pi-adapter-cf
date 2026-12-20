@@ -20,7 +20,7 @@ import { getModel, streamSimple } from "@earendil-works/pi-ai/compat";
 import { DOSessionStorage } from "./do-session-storage.ts";
 import type { ClientMessage, ServerMessage } from "./protocol.ts";
 import { parseClientMessage, serializeServerMessage } from "./protocol.ts";
-import { RunError, Runs, requestId } from "./runs.ts";
+import { LiveRun, RunError, Runs, requestId } from "./runs.ts";
 import {
 	SessionTree as Session,
 	type SessionTreeEntry,
@@ -408,6 +408,7 @@ export function createAgentSessionDOClass<Env extends AgentEnv, Ctx = void>(
 		_submitRun(
 			prompt: Extract<ClientMessage, { type: "prompt" }>,
 			context?: Ctx,
+			live?: LiveRun,
 		) {
 			return this._runs.submit(
 				prompt,
@@ -423,19 +424,46 @@ export function createAgentSessionDOClass<Env extends AgentEnv, Ctx = void>(
 					const start = agent.state.messages.length;
 					// Enrich only after admission: a retry must compare the original input.
 					const text = await this._prepareRunText(prompt.text, context);
-					await agent.prompt(text, prompt.images);
+					const unsubscribe =
+						live &&
+						agent.subscribe((event) => {
+							if (
+								event.type === "message_update" &&
+								event.assistantMessageEvent.type === "text_delta"
+							)
+								live.delta(event.assistantMessageEvent.delta);
+							if (
+								event.type === "message_end" &&
+								event.message.role === "assistant" &&
+								event.message.stopReason === "toolUse"
+							)
+								live.step();
+						});
+					try {
+						await agent.prompt(text, prompt.images);
+					} finally {
+						unsubscribe?.();
+					}
 					await this._persistMessages(agent.state.messages);
 					return agent.state.messages.slice(start);
 				},
+				live,
 			);
 		}
 
 		/** @internal */
 		async _getRun(request: Request): Promise<Response> {
 			try {
-				const body = await request.json<{ requestId: string } | null>();
-				return Response.json(await this._runs.get(requestId(body?.requestId)));
+				const body = await request.json<{
+					requestId: string;
+					text?: string;
+				} | null>();
+				return Response.json(
+					await this._runs.get(requestId(body?.requestId), body?.text),
+				);
 			} catch (error) {
+				if (error instanceof RunError && error.code === "CONFLICT")
+					return Response.json({ error: error.code }, { status: 409 });
 				if (error instanceof RunError || error instanceof SyntaxError)
 					return Response.json({ error: "INVALID_REQUEST" }, { status: 400 });
 				throw error;
@@ -448,8 +476,14 @@ export function createAgentSessionDOClass<Env extends AgentEnv, Ctx = void>(
 				const ctx = await config.extractSessionContext?.(request, this._env);
 				const body =
 					await request.json<Extract<ClientMessage, { type: "prompt" }>>();
-				if (body.requestId !== undefined)
-					return Response.json(await this._submitRun(body, ctx));
+				if (body.requestId !== undefined) {
+					const live =
+						request.headers.get("accept") === "application/x-ndjson"
+							? new LiveRun()
+							: undefined;
+					const result = await this._submitRun(body, ctx, live);
+					return live ? live.response(result) : Response.json(result);
+				}
 				if (this._runs.busy) throw new RunError("BUSY");
 				if (ctx !== undefined) {
 					this._sessionContext = ctx;

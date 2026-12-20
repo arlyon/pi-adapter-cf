@@ -43,6 +43,81 @@ async function fingerprint({ text, images = [] }: Prompt) {
 	).join(".");
 }
 
+// Only the newly admitted HTTP request observes deltas. A duplicate still gets
+// the ordinary keyed result, never another execution or a different run's events.
+export class LiveRun {
+	private controller?: ReadableStreamDefaultController<Uint8Array>;
+	private readonly encoder = new TextEncoder();
+	private readonly body = new ReadableStream<Uint8Array>(
+		{
+			start: (controller) => {
+				this.controller = controller;
+			},
+			cancel: () => {
+				this.controller = undefined;
+			},
+		},
+		new ByteLengthQueuingStrategy({ highWaterMark: 65536 }),
+	);
+	private started = false;
+	private write(value: unknown) {
+		const controller = this.controller;
+		if (!controller) return;
+		if ((controller.desiredSize ?? 0) <= 0) {
+			this.close();
+			return;
+		}
+		controller.enqueue(this.encoder.encode(`${JSON.stringify(value)}\n`));
+	}
+	private close() {
+		this.controller?.close();
+		this.controller = undefined;
+	}
+	start(completion: Promise<void>, read: () => Promise<RunResult>) {
+		this.started = true;
+		this.write({ status: "running" });
+		void completion
+			.then(read)
+			.then((result) => {
+				if (result.status === "completed") {
+					const content = result.messages.flatMap((message) =>
+						message.role === "assistant"
+							? message.content.flatMap((part) =>
+									part.type === "text"
+										? [{ type: "text", text: part.text }]
+										: [],
+								)
+							: [],
+					);
+					this.write({
+						status: "completed",
+						messages: [{ role: "assistant", content }],
+					});
+				} else this.write(result);
+			})
+			.catch(() => this.write({ status: "interrupted" }))
+			.finally(() => this.close());
+	}
+	step() {
+		this.write({ step: "tool" });
+	}
+	delta(delta: string) {
+		if (delta) this.write({ delta });
+	}
+	response(result: RunResult) {
+		if (!this.started) {
+			this.close();
+			return Response.json(result);
+		}
+		return new Response(this.body, {
+			headers: {
+				"Content-Type": "application/x-ndjson",
+				"Cache-Control": "no-store, no-transform",
+			},
+		});
+	}
+}
+
 // One instance per session DO. Serialize admission, never the model call: a
 // duplicate must be able to inspect a live run without waiting for completion.
 export class Runs {
@@ -64,9 +139,15 @@ export class Runs {
 		return record.result;
 	}
 
-	async get(id: string): Promise<RunResult> {
+	async get(id: string, text?: string): Promise<RunResult> {
 		await this.admission;
 		const record = await this.ctx.storage.get<Record>(key(requestId(id)));
+		if (
+			record &&
+			text !== undefined &&
+			record.digest !== (await fingerprint({ type: "prompt", text }))
+		)
+			throw new RunError("CONFLICT");
 		return record ? this.result(id, record) : { status: "not_found" };
 	}
 
@@ -74,6 +155,7 @@ export class Runs {
 		prompt: Prompt,
 		busy: () => boolean,
 		execute: () => Promise<AgentMessage[]>,
+		live?: LiveRun,
 	): Promise<RunResult> {
 		const task = this.admission.then(async (): Promise<RunResult> => {
 			const id = requestId(prompt.requestId);
@@ -92,7 +174,9 @@ export class Runs {
 				[key(id)]: { digest, result },
 			});
 			this.active = id;
-			this.ctx.waitUntil(this.finish(id, digest, execute));
+			const completion = this.finish(id, digest, execute);
+			live?.start(completion, () => this.get(id));
+			this.ctx.waitUntil(completion);
 			return result;
 		});
 		this.admission = task.then(

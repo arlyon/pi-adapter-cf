@@ -114,6 +114,8 @@ wrangler deploy
 
 For keyed prompts, send `{"requestId":"job-1","text":"Hello"}` to the HTTP prompt endpoint, then `{"requestId":"job-1"}` to `get_run`. On WebSocket add `"type":"prompt"` or `"type":"get_run"`; a `run` response contains `requestId` and `result`. HTTP returns the result directly. Authorize access to each session before accepting either operation.
 
+For live HTTP text, set `Accept: application/x-ndjson` on a keyed prompt. A new run returns a `running` line, `{ "delta": "…" }` lines for public assistant text, `{ "step": "tool" }` boundaries after tool-use messages, then the durable terminal result. Inspect the response content type: a duplicate returns ordinary JSON. The completed message contains the full final text, not another delta. Disconnecting does not cancel the run. After interruption use `get_run`; optionally include the original `text` for a text-only request to reject a mismatched key with HTTP 409. Reasoning and tool payloads are not streamed.
+
 The last 64 keyed admissions per session are retained. Identical retries return the existing result; changed input with the same key conflicts. A different prompt while a keyed run is active returns `BUSY`. Poll while `running`. A `completed` result contains the final assistant's text, not tool results or reasoning. Oversized results (over 60,000 serialized UTF-8 bytes) and execution failures return `failed`. `interrupted` means execution may have started before the object restarted. `not_found` may mean the key expired. Neither is proof that repeating an external side effect is safe. Omitting the ID retains fire-and-forget behaviour.
 
 Connect to `/sessions/:id/ws` and send JSON messages:
