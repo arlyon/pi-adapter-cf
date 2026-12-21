@@ -18,7 +18,8 @@ import type { SerializableAgentState, SessionUsage } from "./types.ts";
 // ---------------------------------------------------------------------------
 
 export type RunResult =
-	| { status: "not_found" | "running" | "interrupted" }
+	| { status: "not_found" | "interrupted" }
+	| { status: "running"; retryAfterMs?: number }
 	| { status: "completed"; messages: AgentMessage[] }
 	| { status: "failed"; error: string };
 
