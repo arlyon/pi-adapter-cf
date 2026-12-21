@@ -109,6 +109,23 @@ export interface AgentWorkerConfig<
 	extractSessionContext?: (request: Request, env: Env) => Ctx | Promise<Ctx>;
 
 	/**
+	 * Opt in keyed text turns to durable retry. Capture only a stable, non-secret
+	 * authorization reference (never a bearer token). A null reference disables
+	 * recovery for the turn. Reauthorize returns null to permanently deny replay;
+	 * throw for a temporary authorization outage. Use the deployed Worker version,
+	 * not an isolate ID. No tool execution or ambiguous interruption is replayed.
+	 */
+	runRecovery?: {
+		version: (env: Env) => string;
+		capture: (context: Ctx | undefined) => string | null;
+		reauthorize: (
+			env: Env,
+			reference: string,
+			requestId: string,
+		) => Promise<{ context: Ctx } | null>;
+	};
+
+	/**
 	 * How long (ms) a Durable Object should stay alive after the last
 	 * WebSocket disconnects. After this the DO alarm fires and the agent
 	 * in-memory state is cleared (persisted state remains).

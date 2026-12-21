@@ -730,6 +730,235 @@ describe("AgentSessionDO WebSocket lifecycle", () => {
 // Tests: alarm
 // ---------------------------------------------------------------------------
 
+describe("Durable keyed recovery", () => {
+	const post = (
+		instance: ReturnType<typeof createDO>["instance"],
+		id: string,
+		text: string,
+	) =>
+		instance.fetch(
+			new Request("https://do/prompt", {
+				method: "POST",
+				body: JSON.stringify({ requestId: id, text }),
+			}),
+		);
+	function fixture() {
+		const storage = new MockDurableObjectStorage();
+		const seen: string[][] = [];
+		let error = "OpenAI API error (400): invalid schema";
+		const policy = {
+			capture: () => "owner",
+			reauthorize: vi.fn(
+				async (): Promise<{ context: undefined } | null> => ({
+					context: undefined,
+				}),
+			),
+		};
+		const boot = (version: string) =>
+			createDO(
+				{
+					runRecovery: { ...policy, version: () => version },
+					streamFn: (_model, context) => {
+						seen.push(
+							context.messages
+								.filter((m) => m.role === "user")
+								.map((m) =>
+									typeof m.content === "string"
+										? m.content
+										: JSON.stringify(m.content),
+								),
+						);
+						const stream = createAssistantMessageEventStream();
+						const message = fauxAssistantMessage("answer");
+						if (error) {
+							message.stopReason = "error";
+							message.errorMessage = error;
+							stream.push({ type: "error", reason: "error", error: message });
+						} else {
+							stream.push({ type: "start", partial: message });
+							stream.push({ type: "done", reason: "stop", message });
+						}
+						return stream;
+					},
+				},
+				storage,
+			).instance;
+		return {
+			storage,
+			seen,
+			policy,
+			boot,
+			setError: (value: string) => {
+				error = value;
+			},
+		};
+	}
+	it("wakes a cold session on a new deployment, preserves FIFO, and never repeats a successful run", async () => {
+		const f = fixture();
+		const a = f.boot("a");
+		const alarm = vi.spyOn(f.storage, "setAlarm");
+		expect((await post(a, "id1", "first")).status).toBe(200);
+		await vi.waitFor(() => expect(a._runs.busy).toBe(false));
+		expect(await a._runs.get("id1")).toMatchObject({
+			status: "running",
+			retryAfterMs: expect.any(Number),
+		});
+		expect(alarm).toHaveBeenCalled();
+		expect((await post(a, "id1", "changed")).status).toBe(409);
+		expect((await post(a, "id2", "second")).status).toBe(200);
+		await a.alarm();
+		expect(f.seen).toHaveLength(1);
+		const b = f.boot("b");
+		await b.alarm();
+		await b.alarm();
+		await f.boot("a").alarm();
+		expect(f.seen).toHaveLength(2);
+		f.setError("");
+		const c = f.boot("c");
+		await c.alarm();
+		expect(await c._runs.get("id1")).toMatchObject({ status: "completed" });
+		await c.alarm();
+		expect(await c._runs.get("id2")).toMatchObject({ status: "completed" });
+		expect(f.seen.map((m) => m.length)).toEqual([1, 1, 1, 2]);
+		const d = f.boot("d");
+		await d.alarm();
+		await post(d, "id1", "first");
+		expect(f.seen).toHaveLength(4);
+		expect(f.storage._raw.get("runs:request:id1")).not.toHaveProperty("retry");
+	});
+	it("backs off transient failures and removes pending input at expiry", async () => {
+		const now = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+		try {
+			const f = fixture();
+			f.setError("OpenAI API error (429): retry");
+			const a = f.boot("a");
+			await post(a, "id", "hello");
+			await vi.waitFor(() => expect(a._runs.busy).toBe(false));
+			expect(await a._runs.get("id")).toEqual({
+				status: "running",
+				retryAfterMs: 5000,
+			});
+			await a.alarm();
+			expect(f.seen).toHaveLength(1);
+			clock.mockReturnValue(now + 5000);
+			await a.alarm();
+			expect(f.seen).toHaveLength(2);
+			expect(await a._runs.get("id")).toEqual({
+				status: "running",
+				retryAfterMs: 15000,
+			});
+			clock.mockReturnValue(now + 7 * 86400000);
+			await f.boot("b").alarm();
+			expect(await a._runs.get("id")).toMatchObject({ status: "failed" });
+			expect(f.storage._raw.get("runs:request:id")).not.toHaveProperty("retry");
+			expect(f.seen).toHaveLength(2);
+		} finally {
+			clock.mockRestore();
+		}
+	});
+	it("does not execute under stale authorization or convert a lookup outage into permission", async () => {
+		const f = fixture();
+		const a = f.boot("a");
+		await post(a, "id", "hello");
+		await vi.waitFor(() => expect(a._runs.busy).toBe(false));
+		f.policy.reauthorize
+			.mockRejectedValueOnce(new Error("offline"))
+			.mockResolvedValueOnce(null);
+		const b = f.boot("b");
+		await b.alarm();
+		expect(await b._runs.get("id")).toMatchObject({ status: "running" });
+		await b.alarm();
+		expect(await b._runs.get("id")).toMatchObject({ status: "failed" });
+		expect(f.seen).toHaveLength(1);
+	});
+	it("does not repeat a side effect when the final model call fails", async () => {
+		const storage = new MockDurableObjectStorage();
+		const execute = vi.fn(async () => ({
+			content: [{ type: "text" as const, text: "ok" }],
+			details: null,
+		}));
+		let modelCalls = 0;
+		const boot = (version: string) =>
+			createDO(
+				{
+					runRecovery: {
+						version: () => version,
+						capture: () => "owner",
+						reauthorize: async () => ({ context: undefined }),
+					},
+					tools: () => [
+						{
+							name: "write_once",
+							label: "write",
+							description: "fixture operation",
+							parameters: { type: "object", properties: {} },
+							execute,
+						},
+					],
+					streamFn: () => {
+						const stream = createAssistantMessageEventStream();
+						const message = fauxAssistantMessage("");
+						if (modelCalls++ === 0) {
+							message.stopReason = "toolUse";
+							message.content.push({
+								type: "toolCall",
+								id: "op",
+								name: "write_once",
+								arguments: {},
+							});
+							stream.push({ type: "start", partial: message });
+							stream.push({ type: "done", message, reason: "toolUse" });
+						} else {
+							message.stopReason = "error";
+							message.errorMessage = "OpenAI API error (503)";
+							stream.push({ type: "error", error: message, reason: "error" });
+						}
+						return stream;
+					},
+				},
+				storage,
+			).instance;
+		const a = boot("v1");
+		await post(a, "id", "write");
+		await vi.waitFor(() => expect(a._runs.busy).toBe(false));
+		expect(execute).toHaveBeenCalledOnce();
+		expect(await a._runs.get("id")).toMatchObject({ status: "failed" });
+		await boot("v2").alarm();
+		expect(execute).toHaveBeenCalledOnce();
+		expect(modelCalls).toBe(2);
+	});
+	it("never replays a tool attempt or an interrupted execution", async () => {
+		const f = fixture();
+		const a = f.boot("a");
+		const execution = vi.fn(async (attempt: { toolStarted: boolean }) => {
+			attempt.toolStarted = true;
+			const msg = fauxAssistantMessage("");
+			msg.stopReason = "error";
+			return [msg];
+		});
+		await a._runs.submit(
+			{ type: "prompt", text: "hello", requestId: "id" },
+			() => false,
+			execution,
+			undefined,
+			{ version: "a", reference: "owner" },
+		);
+		await vi.waitFor(() => expect(a._runs.busy).toBe(false));
+		expect(await a._runs.get("id")).toMatchObject({ status: "failed" });
+		await f.boot("b").alarm();
+		expect(f.seen).toHaveLength(0);
+		await f.storage.put("runs:pending", ["old"]);
+		await f.storage.put("runs:request:old", {
+			digest: "old",
+			result: { status: "running" },
+		});
+		await f.boot("c").alarm();
+		expect(await a._runs.get("old")).toEqual({ status: "interrupted" });
+		expect(f.seen).toHaveLength(0);
+	});
+});
+
 describe("AgentSessionDO.alarm", () => {
 	it("destroys agent when no sockets connected", async () => {
 		const { instance } = createDO();

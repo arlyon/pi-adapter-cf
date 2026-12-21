@@ -20,6 +20,7 @@ import { getModel, streamSimple } from "@earendil-works/pi-ai/compat";
 import { DOSessionStorage } from "./do-session-storage.ts";
 import type { ClientMessage, ServerMessage } from "./protocol.ts";
 import { parseClientMessage, serializeServerMessage } from "./protocol.ts";
+import type { Attempt } from "./recovery.ts";
 import { LiveRun, RunError, Runs, requestId } from "./runs.ts";
 import {
 	SessionTree as Session,
@@ -381,10 +382,35 @@ export function createAgentSessionDOClass<Env extends AgentEnv, Ctx = void>(
 		/** @internal */
 		_scheduleIdleAlarm(): void {
 			const idleMs = config.maxSessionIdleMs ?? DEFAULT_IDLE_MS;
-			this._ctx.storage.setAlarm(Date.now() + idleMs);
+			if (config.runRecovery)
+				this._ctx.waitUntil(this._runs.wakeBefore(Date.now() + idleMs));
+			else this._ctx.storage.setAlarm(Date.now() + idleMs);
 		}
 
 		async alarm(): Promise<void> {
+			const policy = config.runRecovery;
+			if (policy) {
+				await this._runs.recover(
+					policy.version(this._env),
+					() => Boolean(this._agent?.state.isStreaming),
+					async (reference, id, text) => {
+						const authorized = await policy.reauthorize(
+							this._env,
+							reference,
+							id,
+						);
+						if (!authorized || policy.capture(authorized.context) !== reference)
+							return null;
+						return (attempt) =>
+							this._executeRun(
+								{ type: "prompt", text, requestId: id },
+								authorized.context,
+								attempt,
+								true,
+							);
+					},
+				);
+			}
 			const sockets = this._ctx.getWebSockets();
 			if (sockets.length === 0 && !this._runs.busy) {
 				// No clients connected — tear down in-memory agent
@@ -410,45 +436,84 @@ export function createAgentSessionDOClass<Env extends AgentEnv, Ctx = void>(
 			context?: Ctx,
 			live?: LiveRun,
 		) {
+			const policy = config.runRecovery;
+			const owner = context ?? this._sessionContext;
+			const reference = policy?.capture(owner);
+			const recovery =
+				policy &&
+				reference !== null &&
+				reference !== undefined &&
+				!prompt.images?.length
+					? { version: policy.version(this._env), reference }
+					: undefined;
 			return this._runs.submit(
 				prompt,
 				() => Boolean(this._agent?.state.isStreaming),
-				async () => {
-					if (context !== undefined) {
-						this._sessionContext = context;
-						await this._ctx.storage.put("session_context", context);
-						this._destroyAgent();
-					}
-					await this._hydrateFromStorageIfNeeded();
-					const agent = this._ensureAgent(this._sessionContext);
-					const start = agent.state.messages.length;
-					// Enrich only after admission: a retry must compare the original input.
-					const text = await this._prepareRunText(prompt.text, context);
-					const unsubscribe =
-						live &&
-						agent.subscribe((event) => {
-							if (
-								event.type === "message_update" &&
-								event.assistantMessageEvent.type === "text_delta"
-							)
-								live.delta(event.assistantMessageEvent.delta);
-							if (
-								event.type === "message_end" &&
-								event.message.role === "assistant" &&
-								event.message.stopReason === "toolUse"
-							)
-								live.step();
-						});
-					try {
-						await agent.prompt(text, prompt.images);
-					} finally {
-						unsubscribe?.();
-					}
-					await this._persistMessages(agent.state.messages);
-					return agent.state.messages.slice(start);
-				},
+				(attempt) =>
+					this._executeRun(prompt, context, attempt, !!recovery, live),
 				live,
+				recovery,
 			);
+		}
+
+		/** @internal */
+		async _executeRun(
+			prompt: Extract<ClientMessage, { type: "prompt" }>,
+			context: Ctx | undefined,
+			attempt: Attempt,
+			recoverable: boolean,
+			live?: LiveRun,
+		) {
+			if (context !== undefined) {
+				this._sessionContext = context;
+				await this._ctx.storage.put("session_context", context);
+				this._destroyAgent();
+			}
+			await this._hydrateFromStorageIfNeeded();
+			const agent = this._ensureAgent(this._sessionContext);
+			const start = agent.state.messages.length;
+			// Enrich only after admission: a retry must compare the original input.
+			const text = await this._prepareRunText(prompt.text, context);
+			const unsubscribe = agent.subscribe((event) => {
+				if (event.type === "tool_execution_start") attempt.toolStarted = true;
+				if (!live) return;
+				if (
+					event.type === "message_update" &&
+					event.assistantMessageEvent.type === "text_delta"
+				)
+					live.delta(event.assistantMessageEvent.delta);
+				if (
+					event.type === "message_end" &&
+					event.message.role === "assistant" &&
+					event.message.stopReason === "toolUse"
+				)
+					live.step();
+			});
+			try {
+				await agent.prompt(text, prompt.images);
+			} finally {
+				unsubscribe?.();
+			}
+			const messages = agent.state.messages.slice(start);
+			const last = messages.at(-1);
+			if (
+				recoverable &&
+				!attempt.toolStarted &&
+				last?.role === "assistant" &&
+				last.stopReason === "error"
+			) {
+				// A retry must see the same committed history, not the failed prompt twice.
+				this._destroyAgent();
+			} else await this._persistMessages(agent.state.messages);
+			return this._prepareRunReply(messages, context);
+		}
+
+		/** @internal Format a retained reply without altering committed model history. */
+		async _prepareRunReply(
+			messages: AgentMessage[],
+			_context?: Ctx,
+		): Promise<AgentMessage[]> {
+			return messages;
 		}
 
 		/** @internal */
