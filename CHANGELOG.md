@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.1](https://github.com/arlyon/pi-adapter-cf/compare/pi-adapter-cf-v0.3.0...pi-adapter-cf-v0.3.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* recover safe keyed prompt failures across Worker deployments ([641404d](https://github.com/arlyon/pi-adapter-cf/commit/641404dff122c89f5c52d2b14620b6ae5c1f445a))
+* recover safe keyed prompt failures across Worker deployments ([3988ef1](https://github.com/arlyon/pi-adapter-cf/commit/3988ef19506584527a499bed5d95994070b0c751))
+
 ## [0.3.0](https://github.com/arlyon/pi-adapter-cf/compare/pi-adapter-cf-v0.2.0...pi-adapter-cf-v0.3.0) (2026-12-20)
 
 
